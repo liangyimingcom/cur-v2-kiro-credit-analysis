@@ -647,14 +647,20 @@ ORDER BY billing_period;
 ## 七、Kiro + Q Developer 合并查询（一站式费用总览）
 
 > 以下查询将 Kiro 和 Q Developer 的数据合并到同一结果集中，方便一次性查看所有 AI 开发工具的费用情况。
-> 全部 7 个 SQL 已实际验证通过，CSV 结果文件在 `query-results-csv-v2/` 文件夹中。
+> 全部 7 个 SQL 已实际验证通过。
 >
 > **费用分类规则（放弃 Tax 行）：**
-> - `line_item_line_item_type = 'Usage'` → 实际费用（blended_cost = unblended_cost）
+>
+> - `line_item_line_item_type = 'Usage'` → 按量计费（Credits 超额费用）
+> - `line_item_line_item_type = 'FlatRateSubscription'` → 固定订阅费（2026-03 起 Kiro 订阅从 `Usage` 迁移至此类型）
 > - `line_item_line_item_type = 'EdpDiscount'` → EDP 折扣（blended_cost=0, unblended_cost=负值）
 >   - Kiro 的 EdpDiscount 按 `line_item_operation` 拆分为 `monthly-subscription` 和 `Credits` 两类
 >   - AmazonQ 的 EdpDiscount 对应 `number-q-dev-subscriptions`
 > - Enterprise Support 为独立费用项（`line_item_product_code LIKE '%Support%'`）
+>
+> **⚠️ FlatRateSubscription 兼容说明（2026-04-03 修正）：**
+> AWS CUR V2 自 2026-03 起将 Kiro 订阅费的 `line_item_line_item_type` 从 `Usage` 变更为 `FlatRateSubscription`。
+> 以下所有 SQL 已使用 `IN ('Usage', 'FlatRateSubscription')` 兼容新旧两种格式。
 
 ### 1、每个用户的完整费用概览（Kiro + Q Developer 合并）
 
@@ -670,10 +676,10 @@ WITH kiro_plans AS (
             WHEN product_usagetype LIKE '%Pro%' THEN 'Pro'
         END as plan
     FROM cur_db.hourly_cur
-    WHERE billing_period = '2026-02'
+    WHERE billing_period = '2026-03'
         AND line_item_product_code = 'Kiro'
         AND line_item_operation = 'monthly-subscription'
-        AND line_item_line_item_type = 'Usage'
+        AND line_item_line_item_type IN ('Usage', 'FlatRateSubscription')
 ),
 all_data AS (
     SELECT 'Kiro' as product,
@@ -682,9 +688,9 @@ all_data AS (
         CAST(line_item_usage_amount AS double) as usage_amt,
         CAST(line_item_blended_cost AS double) as cost
     FROM cur_db.hourly_cur
-    WHERE billing_period = '2026-02'
+    WHERE billing_period = '2026-03'
         AND line_item_product_code = 'Kiro'
-        AND line_item_line_item_type = 'Usage'
+        AND line_item_line_item_type IN ('Usage', 'FlatRateSubscription')
     UNION ALL
     SELECT 'Q Developer',
         SPLIT_PART(line_item_resource_id, 'user/', 2),
@@ -692,7 +698,7 @@ all_data AS (
         CAST(line_item_usage_amount AS double),
         CAST(line_item_blended_cost AS double)
     FROM cur_db.hourly_cur
-    WHERE billing_period = '2026-02'
+    WHERE billing_period = '2026-03'
         AND line_item_product_code = 'AmazonQ'
         AND line_item_operation = 'number-q-dev-subscriptions'
         AND line_item_line_item_type = 'Usage'
@@ -715,18 +721,6 @@ GROUP BY a.product, u.displayname, u.email, COALESCE(kp.plan, 'Pro')
 ORDER BY a.product, total_cost DESC;
 ```
 
-验证结果（2026-02，共 851 行，前 5 行示例）：
-
-| # | product | displayname | email | plan | credits_used | subscription | overage | total_cost |
-|---|---------|-------------|-------|------|-------------|-------------|---------|-----------|
-| 1 | Kiro | UserA_示例用户 | user1@example.com | Pro | 7,321.64 | 20.00 | 252.87 | 272.87 |
-| 2 | Kiro | UserB_示例用户 | user2@example.com | Pro | 3,193.00 | 20.00 | 87.72 | 107.72 |
-| 3 | Kiro | UserC_示例用户 | user3@example.com | Pro | 3,148.98 | 20.00 | 85.96 | 105.96 |
-| 4 | Kiro | UserD_示例用户 | user4@example.com | Pro | 2,801.96 | 20.00 | 72.08 | 92.08 |
-| 5 | Kiro | UserE_示例用户 | user5@example.com | Pro | 2,291.69 | 19.24 | 51.67 | 70.91 |
-
-> EDP 折扣为账户级别，不分摊到用户。用户级别的 blended_cost = unblended_cost。
-
 ### 2、合并超额用户查询
 
 > CSV 结果: `7-2-overage-users.csv`
@@ -741,10 +735,10 @@ WITH kiro_plans AS (
             WHEN product_usagetype LIKE '%Pro%' THEN 'Pro'
         END as plan
     FROM cur_db.hourly_cur
-    WHERE billing_period = '2026-02'
+    WHERE billing_period = '2026-03'
         AND line_item_product_code = 'Kiro'
         AND line_item_operation = 'monthly-subscription'
-        AND line_item_line_item_type = 'Usage'
+        AND line_item_line_item_type IN ('Usage', 'FlatRateSubscription')
 ),
 kiro_usage AS (
     SELECT
@@ -756,7 +750,7 @@ kiro_usage AS (
         SUM(CAST(c.line_item_blended_cost AS double)) as overage_cost
     FROM cur_db.hourly_cur c
     JOIN kiro_plans kp ON SPLIT_PART(c.line_item_resource_id, 'user/', 2) = kp.user_id
-    WHERE c.billing_period = '2026-02'
+    WHERE c.billing_period = '2026-03'
         AND c.line_item_product_code = 'Kiro'
         AND c.line_item_operation = 'Credits'
         AND c.line_item_line_item_type = 'Usage'
@@ -777,16 +771,6 @@ WHERE ku.total_credits > ku.plan_credits
 ORDER BY overage_credits DESC;
 ```
 
-验证结果（2026-02，共 36 个超额用户，前 5 行示例）：
-
-| # | product | displayname | email | plan | plan_credits | credits_used | overage_credits | overage_cost |
-|---|---------|-------------|-------|------|-------------|-------------|----------------|-------------|
-| 1 | Kiro | UserA_示例用户 | user1@example.com | Pro | 1,000 | 7,321.64 | 6,321.64 | $252.87 |
-| 2 | Kiro | UserB_示例用户 | user2@example.com | Pro | 1,000 | 3,193.00 | 2,193.00 | $87.72 |
-| 3 | Kiro | UserC_示例用户 | user3@example.com | Pro | 1,000 | 3,148.98 | 2,148.98 | $85.96 |
-| 4 | Kiro | UserD_示例用户 | user4@example.com | Pro | 1,000 | 2,801.96 | 1,801.96 | $72.08 |
-| 5 | Kiro | UserE_示例用户 | user5@example.com | Pro | 1,000 | 2,291.69 | 1,291.69 | $51.67 |
-
 > Q Developer 目前为纯订阅制（$19/月/用户），无 Credit 超额机制，因此不会出现在超额查询中。
 
 ### 3、全年月度费用趋势（Kiro + Q Developer 并排，EDP 拆分 + Enterprise Support）
@@ -796,8 +780,8 @@ ORDER BY overage_credits DESC;
 ```sql
 WITH kiro_monthly AS (
     SELECT billing_period,
-        COUNT(DISTINCT CASE WHEN line_item_line_item_type = 'Usage' THEN line_item_resource_id END) as users,
-        ROUND(SUM(CASE WHEN line_item_line_item_type = 'Usage' AND line_item_operation = 'monthly-subscription'
+        COUNT(DISTINCT CASE WHEN line_item_line_item_type IN ('Usage', 'FlatRateSubscription') THEN line_item_resource_id END) as users,
+        ROUND(SUM(CASE WHEN line_item_line_item_type IN ('Usage', 'FlatRateSubscription') AND line_item_operation = 'monthly-subscription'
                   THEN CAST(line_item_blended_cost AS double) ELSE 0 END), 2) as subscription_cost,
         ROUND(SUM(CASE WHEN line_item_line_item_type = 'Usage' AND line_item_operation = 'Credits'
                   THEN CAST(line_item_blended_cost AS double) ELSE 0 END), 2) as overage_cost,
@@ -809,7 +793,7 @@ WITH kiro_monthly AS (
                   THEN CAST(line_item_usage_amount AS double) ELSE 0 END), 2) as credits_consumed
     FROM cur_db.hourly_cur
     WHERE line_item_product_code = 'Kiro'
-        AND line_item_line_item_type IN ('Usage', 'EdpDiscount')
+        AND line_item_line_item_type IN ('Usage', 'FlatRateSubscription', 'EdpDiscount')
     GROUP BY billing_period
 ),
 qdev_monthly AS (
@@ -857,18 +841,6 @@ LEFT JOIN support_monthly s ON COALESCE(k.billing_period, q.billing_period) = s.
 ORDER BY billing_period;
 ```
 
-验证结果（全量月度数据）：
-
-| billing_period | kiro_users | kiro_subscription | kiro_overage | kiro_edp_sub | kiro_edp_credits | qdev_users | qdev_subscription | qdev_edp | enterprise_support | total_blended | total_net |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| 2025-11 | 0 | 0.00 | 0.00 | 0.00 | 0.00 | 344 | 5,811.31 | 0.00 | 587.36 | 6,398.67 | 6,398.67 |
-| 2025-12 | 265 | 2,949.70 | 152.13 | 0.00 | 0.00 | 477 | 3,963.23 | 0.00 | 13.99 | 7,079.05 | 7,079.05 |
-| 2026-01 | 532 | 8,546.82 | 1,347.86 | 0.00 | 0.00 | 242 | 4,362.86 | 0.00 | 0.00 | 14,257.54 | 14,257.54 |
-| 2026-02 | 607 | 11,512.92 | 1,133.26 | -1,439.11 | -141.66 | 244 | 4,546.07 | -568.26 | 1,090.35 | 18,282.60 | 16,133.57 |
-| 2026-03 | 846 | 0.00 | 3,127.20 | -2,067.25 | -390.90 | 236 | 3,123.95 | -390.49 | 1,451.85 | 7,703.00 | 4,854.36 |
-
-> EDP 折扣从 2026-02 开始出现。2026-03 的 kiro_subscription=0 是因为当月数据尚未完全结算。
-
 ### 4、每个用户跨产品月度费用明细
 
 > CSV 结果: `7-4-user-monthly-detail.csv`
@@ -882,7 +854,7 @@ WITH all_data AS (
         CAST(line_item_blended_cost AS double) as cost
     FROM cur_db.hourly_cur
     WHERE line_item_product_code = 'Kiro'
-        AND line_item_line_item_type = 'Usage'
+        AND line_item_line_item_type IN ('Usage', 'FlatRateSubscription')
     UNION ALL
     SELECT 'Q Developer', billing_period,
         SPLIT_PART(line_item_resource_id, 'user/', 2),
@@ -908,18 +880,6 @@ GROUP BY a.billing_period, u.displayname, u.email
 ORDER BY u.displayname, a.billing_period;
 ```
 
-验证结果（全量数据，前 5 行示例）：
-
-| # | billing_period | displayname | email | kiro_credits | kiro_cost | qdev_cost | total_cost |
-|---|---------------|-------------|-------|-------------|----------|----------|-----------|
-| 1 | 2026-03 | UserI_示例用户 | user10@example.com | 102.23 | 0.00 | 0.00 | 0.00 |
-| 2 | 2026-03 | UserJ_示例用户 | user11@example.com | 47.65 | 0.00 | 0.00 | 0.00 |
-| 3 | 2026-01 | UserH_示例用户 | user8@example.com | 0.18 | 10.65 | 0.00 | 10.65 |
-| 4 | 2026-02 | UserH_示例用户 | user8@example.com | 0.68 | 20.00 | 0.00 | 20.00 |
-| 5 | 2026-02 | UserK_示例用户 | user9@example.com | 642.49 | 13.53 | 0.00 | 13.53 |
-
-> 注：2026-03 部分用户 kiro_cost=0 是因为当月数据尚未完全结算（subscription 费用未出账）。
-
 ### 5、同时使用 Kiro 和 Q Developer 的用户（交叉用户分析）
 
 > CSV 结果: `7-5-cross-product-users.csv`
@@ -928,14 +888,14 @@ ORDER BY u.displayname, a.billing_period;
 WITH kiro_users AS (
     SELECT DISTINCT SPLIT_PART(line_item_resource_id, 'user/', 2) as user_id
     FROM cur_db.hourly_cur
-    WHERE billing_period = '2026-02'
+    WHERE billing_period = '2026-03'
         AND line_item_product_code = 'Kiro'
-        AND line_item_line_item_type = 'Usage'
+        AND line_item_line_item_type IN ('Usage', 'FlatRateSubscription')
 ),
 qdev_users AS (
     SELECT DISTINCT SPLIT_PART(line_item_resource_id, 'user/', 2) as user_id
     FROM cur_db.hourly_cur
-    WHERE billing_period = '2026-02'
+    WHERE billing_period = '2026-03'
         AND line_item_product_code = 'AmazonQ'
         AND line_item_operation = 'number-q-dev-subscriptions'
         AND line_item_line_item_type = 'Usage'
@@ -957,22 +917,6 @@ LEFT JOIN cur_db.identity_center_users u
 ORDER BY usage_pattern, u.displayname;
 ```
 
-验证结果（2026-02，共 847 个用户）：
-
-| usage_pattern | 用户数 |
-|---|---|
-| Both（同时使用 Kiro + Q Developer） | 4 |
-| Kiro Only | 603 |
-| Q Developer Only | 240 |
-
-示例数据：
-
-| # | displayname | email | uses_kiro | uses_qdev | usage_pattern |
-|---|-------------|-------|-----------|-----------|--------------|
-| 1 | UserF_示例用户 | user6@example.com | Y | Y | Both |
-| 2 | UserG_示例用户 | user7@example.com | Y | Y | Both |
-| 3 | UserH_示例用户 | user8@example.com | Y | | Kiro Only |
-
 ### 6、查询指定月份跨产品每个用户每天的费用情况
 
 > CSV 结果: `7-6-daily-cross-product.csv`
@@ -988,10 +932,10 @@ WITH kiro_plans AS (
             WHEN product_usagetype LIKE '%Pro%' THEN 'Pro'
         END as plan
     FROM cur_db.hourly_cur
-    WHERE billing_period = '2026-02'
+    WHERE billing_period = '2026-03'
         AND line_item_product_code = 'Kiro'
         AND line_item_operation = 'monthly-subscription'
-        AND line_item_line_item_type = 'Usage'
+        AND line_item_line_item_type IN ('Usage', 'FlatRateSubscription')
 ),
 all_data AS (
     SELECT 'Kiro' as product,
@@ -1001,9 +945,9 @@ all_data AS (
         CAST(line_item_usage_amount AS double) as usage_amt,
         CAST(line_item_blended_cost AS double) as cost
     FROM cur_db.hourly_cur
-    WHERE billing_period = '2026-02'
+    WHERE billing_period = '2026-03'
         AND line_item_product_code = 'Kiro'
-        AND line_item_line_item_type = 'Usage'
+        AND line_item_line_item_type IN ('Usage', 'FlatRateSubscription')
     UNION ALL
     SELECT 'Q Developer',
         SPLIT_PART(line_item_resource_id, 'user/', 2),
@@ -1012,7 +956,7 @@ all_data AS (
         CAST(line_item_usage_amount AS double),
         CAST(line_item_blended_cost AS double)
     FROM cur_db.hourly_cur
-    WHERE billing_period = '2026-02'
+    WHERE billing_period = '2026-03'
         AND line_item_product_code = 'AmazonQ'
         AND line_item_operation = 'number-q-dev-subscriptions'
         AND line_item_line_item_type = 'Usage'
@@ -1038,18 +982,6 @@ GROUP BY DATE(a.usage_ts), u.displayname, u.email, COALESCE(kp.plan, 'QDevPro')
 ORDER BY u.displayname, usage_date;
 ```
 
-验证结果（2026-02，前 5 行示例）：
-
-| # | usage_date | displayname | email | plan | kiro_daily_credits | kiro_subscription | kiro_overage | qdev_subscription | daily_total |
-|---|-----------|-------------|-------|------|-------------------|------------------|-------------|------------------|------------|
-| 1 | 2026-02-01 | UserH_示例用户 | user8@example.com | Pro | 0.00 | 0.71 | 0.00 | 0.00 | 0.71 |
-| 2 | 2026-02-02 | UserH_示例用户 | user8@example.com | Pro | 0.00 | 0.71 | 0.00 | 0.00 | 0.71 |
-| 3 | 2026-02-03 | UserH_示例用户 | user8@example.com | Pro | 0.00 | 0.71 | 0.00 | 0.00 | 0.71 |
-| 4 | 2026-02-04 | UserH_示例用户 | user8@example.com | Pro | 0.00 | 0.71 | 0.00 | 0.00 | 0.71 |
-| 5 | 2026-02-05 | UserH_示例用户 | user8@example.com | Pro | 0.00 | 0.71 | 0.00 | 0.00 | 0.71 |
-
-> Pro Plan 每日订阅费 = $20/月 ÷ 28天 ≈ $0.71/天。
-
 ### 7、费用分类明细（EDP 拆分 + Enterprise Support）
 
 > CSV 结果: `7-7-cost-breakdown.csv`
@@ -1057,16 +989,16 @@ ORDER BY u.displayname, usage_date;
 
 ```sql
 SELECT 'Kiro subscription' as category,
-    ROUND(SUM(CASE WHEN line_item_line_item_type = 'Usage'
+    ROUND(SUM(CASE WHEN line_item_line_item_type IN ('Usage', 'FlatRateSubscription')
               THEN CAST(line_item_blended_cost AS double) ELSE 0 END), 2) as blended_cost,
     ROUND(SUM(CASE WHEN line_item_line_item_type = 'EdpDiscount'
               THEN CAST(line_item_unblended_cost AS double) ELSE 0 END), 2) as edp_discount,
     ROUND(SUM(CAST(line_item_unblended_cost AS double)), 2) as net_cost
 FROM cur_db.hourly_cur
-WHERE billing_period = '2026-02'
+WHERE billing_period = '2026-03'
     AND line_item_product_code = 'Kiro'
     AND line_item_operation = 'monthly-subscription'
-    AND line_item_line_item_type IN ('Usage', 'EdpDiscount')
+    AND line_item_line_item_type IN ('Usage', 'FlatRateSubscription', 'EdpDiscount')
 UNION ALL
 SELECT 'Kiro overage (Credits)',
     ROUND(SUM(CASE WHEN line_item_line_item_type = 'Usage'
@@ -1075,7 +1007,7 @@ SELECT 'Kiro overage (Credits)',
               THEN CAST(line_item_unblended_cost AS double) ELSE 0 END), 2),
     ROUND(SUM(CAST(line_item_unblended_cost AS double)), 2)
 FROM cur_db.hourly_cur
-WHERE billing_period = '2026-02'
+WHERE billing_period = '2026-03'
     AND line_item_product_code = 'Kiro'
     AND line_item_operation = 'Credits'
     AND line_item_line_item_type IN ('Usage', 'EdpDiscount')
@@ -1087,7 +1019,7 @@ SELECT 'Q Developer subscription',
               THEN CAST(line_item_unblended_cost AS double) ELSE 0 END), 2),
     ROUND(SUM(CAST(line_item_unblended_cost AS double)), 2)
 FROM cur_db.hourly_cur
-WHERE billing_period = '2026-02'
+WHERE billing_period = '2026-03'
     AND line_item_product_code = 'AmazonQ'
     AND line_item_operation = 'number-q-dev-subscriptions'
     AND line_item_line_item_type IN ('Usage', 'EdpDiscount')
@@ -1097,30 +1029,21 @@ SELECT 'Enterprise Support',
     0,
     ROUND(SUM(CAST(line_item_unblended_cost AS double)), 2)
 FROM cur_db.hourly_cur
-WHERE billing_period = '2026-02'
+WHERE billing_period = '2026-03'
     AND line_item_product_code LIKE '%Support%'
     AND line_item_line_item_type = 'Usage'
 UNION ALL
 SELECT 'TOTAL',
-    ROUND(SUM(CASE WHEN line_item_line_item_type = 'Usage'
+    ROUND(SUM(CASE WHEN line_item_line_item_type IN ('Usage', 'FlatRateSubscription')
               THEN CAST(line_item_blended_cost AS double) ELSE 0 END), 2),
     ROUND(SUM(CASE WHEN line_item_line_item_type = 'EdpDiscount'
               THEN CAST(line_item_unblended_cost AS double) ELSE 0 END), 2),
     ROUND(SUM(CAST(line_item_unblended_cost AS double)), 2)
 FROM cur_db.hourly_cur
-WHERE billing_period = '2026-02'
-    AND line_item_line_item_type IN ('Usage', 'EdpDiscount');
+WHERE billing_period = '2026-03'
+    AND line_item_line_item_type IN ('Usage', 'FlatRateSubscription', 'EdpDiscount');
 ```
 
-验证结果（2026-02）：
-
-| category | blended_cost | edp_discount | net_cost |
-|----------|-------------|-------------|---------|
-| Kiro subscription | $11,512.92 | -$1,439.11 | $10,073.80 |
-| Kiro overage (Credits) | $1,133.26 | -$141.66 | $991.60 |
-| Q Developer subscription | $4,546.07 | -$568.26 | $3,977.81 |
-| Enterprise Support | $1,090.35 | $0.00 | $1,090.35 |
-| **TOTAL** | **$19,163.08** | **-$2,259.09** | **$16,903.99** |
 
 ---
 
